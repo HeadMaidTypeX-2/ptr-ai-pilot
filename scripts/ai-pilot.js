@@ -274,15 +274,51 @@ function moveSummary(item, token) {
     frequency: freqType,
     actionCost: Object.entries(item.system?.actionCost ?? {}).filter(([, v]) => v).map(([k]) => k),
     ...availability(item),
+    ...activityList(item),
     effect: stripHTML(item.system?.effect || item.system?.snippet),
   };
+}
+
+/** PTR 4.5+: an item's currently visible activities. [] on older PTR or items without any. */
+function activitiesOf(item) {
+  return [...(item.visibleActivities ?? [])];
+}
+
+/** Only worth listing when there is a choice; otherwise PTR uses the single one. */
+function activityList(item) {
+  const list = activitiesOf(item);
+  if (list.length < 2) return {};
+  return { activities: list.map((a) => ({ id: a.id, name: a.displayName, type: a.type, available: !a.onCooldown })) };
+}
+
+/**
+ * Which activity `use` should run. PTR opens a choice dialog when there are several, which would
+ * hang the pilot, so an ambiguous call is refused with the options listed.
+ */
+function pickActivity(item, ref) {
+  const list = activitiesOf(item);
+  const names = () => list.map((a) => a.displayName).join(", ") || "none";
+  if (ref) {
+    const r = lower(ref);
+    const hit = list.find((a) => a.id === ref) ?? list.find((a) => lower(a.displayName) === r || lower(a.activitySlug) === r);
+    if (!hit) throw new Error(`${item.name} has no available activity "${ref}". Available: ${names()}.`);
+    return hit;
+  }
+  if (list.length > 1) throw new Error(`${item.name} has several activities; pass \`activity\`. Available: ${names()}.`);
+  return list[0] ?? null;
 }
 
 function availability(item) {
   const freqType = item.system?.frequency?.type;
   const freq = CONFIG.PTU?.data?.frequencies?.[freqType];
-  if (freqType === "static") return { available: false, reason: "Static (passive)" };
-  if (item.isUsageProhibited?.({ notify: false })) return { available: false, reason: "Prohibited (Frozen, Loafing or Disabled)" };
+  const activities = activitiesOf(item);
+  // PTR 4.5+: a static item can still carry a usable activity (e.g. an ApplyEffect).
+  if (freqType === "static" && !activities.length) return { available: false, reason: "Static (passive)" };
+  if ((item.system?.activities?.size ?? 0) > 0 && !activities.length) return { available: false, reason: "None of its activities can be used right now" };
+  if (item.isUsageProhibited?.({ notify: false, skipAP: true })) return { available: false, reason: "Prohibited (Frozen, Loafing or Disabled)" };
+  const apCost = Number(item.system?.ap?.cost) || 0;
+  const ap = item.actor?.system?.ap;
+  if (apCost > 0 && ap && apCost > (Number(ap.value) || 0)) return { available: false, reason: `Needs ${apCost} AP (${Number(ap.value) || 0} left)` };
   let usePP = false;
   try { usePP = game.settings.get("ptu", "variant.usePP"); } catch {}
   if (freq?.limited && !usePP) {
@@ -291,6 +327,7 @@ function availability(item) {
     if (used >= max) return { available: false, reason: `${freqType}: ${used}/${max} used` };
   }
   if (freq?.eot && (item.flags?.ptu?.eot ?? 0) > 0) return { available: false, reason: "Used too recently (EOT)" };
+  if (activities.length && activities.every((a) => a.onCooldown)) return { available: false, reason: "Every activity is on cooldown" };
   return { available: true };
 }
 
@@ -320,7 +357,7 @@ function actorDetail(token) {
     abilities: (it.ability ?? []).map((a) => ({ name: a.name, frequency: a.system?.frequency?.type, effect: stripHTML(a.system?.effect || a.system?.snippet, 300) })),
     features: (it.feat ?? []).map((f) => ({
       id: f.id, name: f.name, frequency: f.system?.frequency?.type,
-      actionCost: actionCostOf(f), usesLeft: usesLeft(f), ...availability(f),
+      actionCost: actionCostOf(f), usesLeft: usesLeft(f), ...availability(f), ...activityList(f),
       effect: stripHTML(f.system?.effect || f.system?.snippet, 300),
     })),
     edges: (it.edge ?? []).map((e) => e.name),
@@ -405,10 +442,12 @@ async function runRelay({ kind, args, from }) {
       const origin = await fromUuid(message.flags?.ptu?.origin?.actor ?? "");
       const item = await fromUuid(message.flags?.ptu?.origin?.item ?? "");
       if (!origin) throw new Error("Usage message has no origin actor.");
-      const domains = message.flags?.ptu?.context?.domains ?? ["apply-effects", ...buildItemDomains(item, "apply-effects")];
+      const activityId = message.flags?.ptu?.origin?.activityId ?? null; // PTR 4.5+
+      const activity = activityId ? item?.system?.activities?.get(activityId) ?? null : null;
+      const domains = message.flags?.ptu?.context?.domains ?? ["apply-effects", ...buildItemDomains(item, "apply-effects", activity)];
       const targets = (args.targetUuids ?? []).map((u) => fromUuidSync(u)?.actor).filter(Boolean).map((actor) => ({ actor }));
       await applyPostAttackEffects({
-        origin, item, targets, targetDomains: domains, originDomains: domains,
+        origin, item, activity, targets, targetDomains: domains, originDomains: domains,
         messageOptions: message.flags?.ptu?.context?.options ?? [], roll: 0,
       });
       return { applied: targets.length };
@@ -614,9 +653,10 @@ export const COMMANDS = {
 
   /**
    * Use a move, feature or item. `targets` are token refs. Rolls with no dialog, then applies
-   * damage / effects through the GM exactly as the chat buttons would.
+   * damage / effects through the GM exactly as the chat buttons would. `activity` (name, slug or
+   * id) picks one when the item has several (e.g. Type Ace).
    */
-  async use({ token: ref, item: itemRef, targets = [], force = false, offTurn = false, apply = true, consume = false }) {
+  async use({ token: ref, item: itemRef, targets = [], force = false, offTurn = false, apply = true, consume = false, activity: activityRef }) {
     const token = findToken(ref);
     requirePiloted(token);
     const warning = turnCheck(token, offTurn);
@@ -625,6 +665,10 @@ export const COMMANDS = {
     if (!item) throw new Error(`${token.name} has no move or item "${itemRef}".`);
     const avail = availability(item);
     if (!avail.available && !force) throw new Error(`${item.name} is unavailable: ${avail.reason}.`);
+    const activity = pickActivity(item, activityRef);
+    if (activity?.onCooldown && !force) throw new Error(`${item.name} (${activity.displayName}) is on cooldown.`);
+    const damaging = activity ? !!activity.isDamaging : item.type === "move" && item.isDamaging;
+    const quantityBefore = Number(item.system?.quantity ?? 1);
 
     const targetTokens = targets.map(findToken);
     const ranges = targetTokens.map((t) => ({ name: t.name, distance: distanceBetween(token, t), adjacent: isAdjacent(token, t) }));
@@ -646,14 +690,16 @@ export const COMMANDS = {
     // (check.js:314); a plain object became null there and the damage dialog appeared.
     const event = new MouseEvent("click", { shiftKey: !game.settings.get("ptu", "skipRollDialog") });
     const { messages, notes } = await capture(async (messages) => {
-      await item.use({ event, targets: targetTokens.length ? targetTokens : undefined });
+      await item.use({ event, targets: targetTokens.length ? targetTokens : undefined, ...(activity ? { activityId: activity.id } : {}) });
       // Damaging move with autoRollDamage off: roll damage as the chat button would.
       const attackMsg = messages.find((m) => ctxType(m) === "attack-roll");
       const hasHit = (attackMsg?.targets ?? []).some((t) => t.outcome === "hit" || t.outcome === "crit-hit");
-      if (item.type === "move" && item.isDamaging && attackMsg && hasHit && !messages.some((m) => ctxType(m) === "damage-roll")) {
+      if (damaging && attackMsg && hasHit && !messages.some((m) => ctxType(m) === "damage-roll")) {
         await sleep(200);
         if (!messages.some((m) => ctxType(m) === "damage-roll")) {
-          await item.damage({ event, options: attackMsg.context?.options ?? [], targets: attackMsg.targets, rollResult: attackMsg.context?.rollResult ?? null });
+          const params = { event, options: attackMsg.context?.options ?? [], targets: attackMsg.targets, rollResult: attackMsg.context?.rollResult ?? null };
+          if (activity) await activity.rollDamage(params);
+          else await item.damage(params);
         }
       }
     });
@@ -661,7 +707,7 @@ export const COMMANDS = {
     const attackMsg = messages.find((m) => ctxType(m) === "attack-roll");
     const damageMsg = messages.find((m) => ctxType(m) === "damage-roll");
     const usageMsg = messages.find((m) => ctxType(m) === "usage");
-    const result = { item: item.name, ranges, ...(warning ? { warning } : {}) };
+    const result = { item: item.name, ...(activity?.name ? { activity: activity.displayName } : {}), ranges, ...(warning ? { warning } : {}) };
     if (notes.length) result.notices = notes;
     if (!messages.length) {
       result.used = false;
@@ -680,7 +726,7 @@ export const COMMANDS = {
     if (apply) {
       try {
         if (damageMsg) result.applied = { damage: await relay("damage", { messageId: damageMsg.id }) };
-        else if (attackMsg && !(item.type === "move" && item.isDamaging)) result.applied = { effects: await relay("attackEffects", { messageId: attackMsg.id }) };
+        else if (attackMsg && !damaging) result.applied = { effects: await relay("attackEffects", { messageId: attackMsg.id }) };
         else if (usageMsg) {
           const targetUuids = (targetTokens.length ? targetTokens : [token]).map((t) => t.document.uuid);
           result.applied = { effects: await relay("usageEffects", { messageId: usageMsg.id, targetUuids }) };
@@ -690,12 +736,16 @@ export const COMMANDS = {
       }
       await sleep(300);
     }
-    // PTR's use() never reduces quantity; the pilot does when told the item is spent.
-    if (consume && item.type === "item") {
-      const q = Number(item.system?.quantity ?? 1);
-      if (q > 1) await item.update({ "system.quantity": q - 1 });
-      else await item.delete();
-      result.consumed = { name: item.name, left: Math.max(0, q - 1) };
+    // PTR 4.5+ spends an item itself when its activity consumes quantity, but most items
+    // (Potions, Revives) don't. Only spend it here if PTR didn't, so it is never spent twice.
+    if (item.system?.quantity !== undefined) {
+      const quantityNow = Number(actor.items.get(item.id)?.system?.quantity ?? 0);
+      if (quantityNow < quantityBefore) result.consumed = { name: item.name, left: quantityNow, by: "PTR" };
+      else if (consume) {
+        if (quantityBefore > 1) await item.update({ "system.quantity": quantityBefore - 1 });
+        else await item.delete();
+        result.consumed = { name: item.name, left: Math.max(0, quantityBefore - 1) };
+      }
     }
     result.targets = targetTokens.map((t, i) => ({ before: before[i], after: hpLine(t) }));
     result.self = hpLine(token);

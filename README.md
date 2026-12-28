@@ -52,7 +52,7 @@ to the bridge. The other clients only take part as the GM relay (see below).
 | `state` | – | Scene, round/turn and every combatant. Own actors appear in full; others show HP %, types, stages, conditions and position. |
 | `actor` | `token` | One own actor in full: stats, evasion, skill ranks, AP, moves (with availability), abilities, features (action cost, uses left), edges, items. |
 | `move` | `token`, `to: {col,row}` or `path`, `action?`, `force?` | Moves the token, checked against its movement capability. Walls stop it. |
-| `use` | `token`, `item`, `targets: [...]`, `force?`, `offTurn?`, `apply?`, `consume?` | Uses a move or item with no roll dialog, then applies damage and effects. Frequency and range are checked first. |
+| `use` | `token`, `item`, `targets: [...]`, `force?`, `offTurn?`, `apply?`, `consume?`, `activity?` | Uses a move or item with no roll dialog, then applies damage and effects. Frequency, AP and range are checked first. `activity` (name, slug or id) is needed when the item has several PTR 4.5 activities, listed by `actor`. `consume` spends one of the item unless PTR already did. |
 | `endTurn` | – | Advances the tracker if it is a piloted combatant's turn. |
 | `say` | `token`, `text` | In-character chat line. |
 | `target` | `targets` | Sets targets only. |
@@ -164,4 +164,6 @@ chat, and ending turns.
 
 Added after that test, and not yet tested in play: party, send out, recall and switch; standing orders and interrupts.
 
-Not supported yet: Struggle attacks (PTR builds them at runtime); bag items on others are untested, and PTR doesn't reduce their quantity.
+Not supported yet: Struggle attacks (PTR builds them at runtime); bag items on others are untested. PTR reduces the quantity only of items whose activity consumes it, so pass `consume` for the rest.
+
+PTR 4.5 (activities) is supported from reading its source, checked against 4.5.0.2, and not yet tested in play.
