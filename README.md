@@ -166,4 +166,4 @@ Added after that test, and not yet tested in play: party, send out, recall and s
 
 Not supported yet: Struggle attacks (PTR builds them at runtime); bag items on others are untested. PTR reduces the quantity only of items whose activity consumes it, so pass `consume` for the rest.
 
-PTR 4.5 (activities) is supported from reading its source, checked against 4.5.0.2, and not yet tested in play.
+PTR 4.5 (activities) is supported from reading its source, checked against 4.5.0.3, and not yet tested in play.

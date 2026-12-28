@@ -273,7 +273,7 @@ function moveSummary(item, token) {
     range: item.system?.range,
     frequency: freqType,
     actionCost: Object.entries(item.system?.actionCost ?? {}).filter(([, v]) => v).map(([k]) => k),
-    ...availability(item),
+    ...availability(item, { planning: true }),
     ...activityList(item),
     effect: stripHTML(item.system?.effect || item.system?.snippet),
   };
@@ -282,6 +282,11 @@ function moveSummary(item, token) {
 /** PTR 4.5+: an item's currently visible activities. [] on older PTR or items without any. */
 function activitiesOf(item) {
   return [...(item.visibleActivities ?? [])];
+}
+
+/** Do any of the item's activities depend on who is targeted? */
+function needsTarget(item) {
+  return [...(item.system?.activities ?? [])].some((a) => JSON.stringify(a?.visibility ?? []).includes("target:"));
 }
 
 /** Only worth listing when there is a choice; otherwise PTR uses the single one. */
@@ -308,13 +313,19 @@ function pickActivity(item, ref) {
   return list[0] ?? null;
 }
 
-function availability(item) {
+function availability(item, { planning = false } = {}) {
   const freqType = item.system?.frequency?.type;
   const freq = CONFIG.PTU?.data?.frequencies?.[freqType];
   const activities = activitiesOf(item);
   // PTR 4.5+: a static item can still carry a usable activity (e.g. an ApplyEffect).
   if (freqType === "static" && !activities.length) return { available: false, reason: "Static (passive)" };
-  if ((item.system?.activities?.size ?? 0) > 0 && !activities.length) return { available: false, reason: "None of its activities can be used right now" };
+  let note;
+  if ((item.system?.activities?.size ?? 0) > 0 && !activities.length) {
+    // PTR 4.5.0.3: visibility can depend on the target (Dream Eater needs a sleeping one). While
+    // planning, before a target is chosen, that isn't a reason to call the move unavailable.
+    if (!planning || !needsTarget(item)) return { available: false, reason: "None of its activities can be used right now" };
+    note = "Only works on a target that meets its condition (see its effect)";
+  }
   if (item.isUsageProhibited?.({ notify: false, skipAP: true })) return { available: false, reason: "Prohibited (Frozen, Loafing or Disabled)" };
   const apCost = Number(item.system?.ap?.cost) || 0;
   const ap = item.actor?.system?.ap;
@@ -328,7 +339,7 @@ function availability(item) {
   }
   if (freq?.eot && (item.flags?.ptu?.eot ?? 0) > 0) return { available: false, reason: "Used too recently (EOT)" };
   if (activities.length && activities.every((a) => a.onCooldown)) return { available: false, reason: "Every activity is on cooldown" };
-  return { available: true };
+  return { available: true, ...(note ? { note } : {}) };
 }
 
 function actorDetail(token) {
@@ -357,7 +368,7 @@ function actorDetail(token) {
     abilities: (it.ability ?? []).map((a) => ({ name: a.name, frequency: a.system?.frequency?.type, effect: stripHTML(a.system?.effect || a.system?.snippet, 300) })),
     features: (it.feat ?? []).map((f) => ({
       id: f.id, name: f.name, frequency: f.system?.frequency?.type,
-      actionCost: actionCostOf(f), usesLeft: usesLeft(f), ...availability(f), ...activityList(f),
+      actionCost: actionCostOf(f), usesLeft: usesLeft(f), ...availability(f, { planning: true }), ...activityList(f),
       effect: stripHTML(f.system?.effect || f.system?.snippet, 300),
     })),
     edges: (it.edge ?? []).map((e) => e.name),
@@ -556,21 +567,29 @@ async function capture(fn) {
   n.warn = grab("warn"); n.error = grab("error"); n.info = grab("info");
   // Safety net: a PTR roll dialog (CheckModifiersDialog, DamageModifiersDialog, CheckDialog…)
   // that opens during a pilot command would block it until a human clicks. Confirm it.
-  const dialogHook = Hooks.on("renderApplication", (app, html) => {
-    if (!/ModifiersDialog|CheckDialog/.test(app?.constructor?.name ?? "")) return;
-    const root = html?.[0] ?? html;
+  // PTR 4.5.0.3 moved these to ApplicationV2, which has its own render hook and whose element
+  // includes the header's Close button, so only ever click the actual roll button.
+  const confirmed = new WeakSet();
+  const confirmDialog = (app, html) => {
+    if (!/ModifiersDialog|CheckDialog/.test(app?.constructor?.name ?? "") || confirmed.has(app)) return;
+    confirmed.add(app);
     setTimeout(() => {
-      const btn = root?.querySelector?.('button[type="submit"], button.roll, button[data-button="roll"], button');
-      notes.push({ level: "info", text: `Auto-confirmed ${app.constructor.name}` });
+      const root = app.element?.[0] ?? app.element ?? html?.[0] ?? html;
+      const btn = ['button[data-action="roll"]', "button.roll", 'button[data-button="roll"]', 'button[type="submit"]']
+        .map((s) => root?.querySelector?.(s)).find(Boolean);
+      notes.push(btn
+        ? { level: "info", text: `Auto-confirmed ${app.constructor.name}` }
+        : { level: "warn", text: `${app.constructor.name} opened and has no roll button the pilot knows; it needs a click.` });
       btn?.click();
     }, 100);
-  });
+  };
+  const dialogHooks = ["renderApplication", "renderApplicationV2"].map((name) => [name, Hooks.on(name, confirmDialog)]);
   try {
     const result = await fn(messages);
     await sleep(400); // message hooks settle
     return { result, messages, notes };
   } finally {
-    Hooks.off("renderApplication", dialogHook);
+    for (const [name, id] of dialogHooks) Hooks.off(name, id);
     Hooks.off("createChatMessage", hookId);
     Object.assign(n, orig);
   }
@@ -663,6 +682,8 @@ export const COMMANDS = {
     const actor = token.actor;
     const item = findItem(actor, itemRef);
     if (!item) throw new Error(`${token.name} has no move or item "${itemRef}".`);
+    const targetTokens = targets.map(findToken);
+    await setTargets(targetTokens); // first: PTR 4.5.0.3 picks an item's activities by the target
     const avail = availability(item);
     if (!avail.available && !force) throw new Error(`${item.name} is unavailable: ${avail.reason}.`);
     const activity = pickActivity(item, activityRef);
@@ -670,7 +691,6 @@ export const COMMANDS = {
     const damaging = activity ? !!activity.isDamaging : item.type === "move" && item.isDamaging;
     const quantityBefore = Number(item.system?.quantity ?? 1);
 
-    const targetTokens = targets.map(findToken);
     const ranges = targetTokens.map((t) => ({ name: t.name, distance: distanceBetween(token, t), adjacent: isAdjacent(token, t) }));
     if (item.type === "move") {
       const { reach, raw } = moveRange(item);
@@ -682,7 +702,6 @@ export const COMMANDS = {
     }
 
     const before = targetTokens.map(hpLine);
-    await setTargets(targetTokens);
     token.control({ releaseOthers: true });
 
     // eventToRollParams: skipDialog = shiftKey ? !setting : setting  ->  always skip.
